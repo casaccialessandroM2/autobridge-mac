@@ -184,110 +184,82 @@ async fn update_advanced_config(
     Ok(())
 }
 
-/// Test della connessione al relay: 10 ping, misura RTT e packet loss.
+/// Test della connessione internet del cliente via TCP su endpoint pubblici.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConnectionTestResult {
-    pub success:          bool,
-    pub relay_url:        String,
-    pub pings_sent:       u32,
-    pub pings_received:   u32,
-    pub packet_loss_pct:  u8,
-    pub latency_min_ms:   u32,
-    pub latency_max_ms:   u32,
-    pub latency_avg_ms:   u32,
-    pub error:            Option<String>,
+    pub success:         bool,
+    pub pings_sent:      u32,
+    pub pings_received:  u32,
+    pub packet_loss_pct: u8,
+    pub latency_min_ms:  u32,
+    pub latency_max_ms:  u32,
+    pub latency_avg_ms:  u32,
+    pub rating:          String, // "Eccellente" | "Buona" | "Scarsa" | "Assente"
+    pub error:           Option<String>,
 }
 
 #[tauri::command]
-async fn test_connection(
-    state: tauri::State<'_, Arc<AppState>>,
-) -> Result<ConnectionTestResult, String> {
+async fn test_connection() -> Result<ConnectionTestResult, String> {
     use tokio::time::{timeout, Duration, Instant};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
-    use serde_json::{json, Value};
+    use tokio::net::TcpStream;
 
-    let relay_url = state.config.lock().await.relay_url.clone();
+    // Endpoint pubblici affidabili: Cloudflare DNS, Google DNS, Apple
+    let targets = [
+        "1.1.1.1:80",
+        "8.8.8.8:80",
+        "17.253.144.10:80", // apple.com
+    ];
 
-    let connect_result = timeout(
-        Duration::from_secs(8),
-        tokio_tungstenite::connect_async(&relay_url),
-    ).await;
+    const ATTEMPTS: u32 = 5; // tentativi per endpoint
+    let mut all_rtts: Vec<u32> = Vec::new();
+    let mut total_sent: u32 = 0;
 
-    let (mut ws, _) = match connect_result {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Ok(ConnectionTestResult {
-            success: false,
-            relay_url,
-            pings_sent: 0,
-            pings_received: 0,
-            packet_loss_pct: 100,
-            latency_min_ms: 0,
-            latency_max_ms: 0,
-            latency_avg_ms: 0,
-            error: Some(format!("Connessione fallita: {e}")),
-        }),
-        Err(_) => return Ok(ConnectionTestResult {
-            success: false,
-            relay_url,
-            pings_sent: 0,
-            pings_received: 0,
-            packet_loss_pct: 100,
-            latency_min_ms: 0,
-            latency_max_ms: 0,
-            latency_avg_ms: 0,
-            error: Some("Timeout connessione (8s)".to_string()),
-        }),
-    };
-
-    const N: u32 = 10;
-    let mut rtts: Vec<u32> = Vec::with_capacity(N as usize);
-
-    for i in 0..N {
-        let sent_at = Instant::now();
-        let ping = json!({ "type": "ping_test", "seq": i }).to_string();
-
-        if ws.send(Message::Text(ping.into())).await.is_err() {
-            break;
-        }
-
-        // Aspetta qualsiasi risposta entro 2s (il relay risponderà error "Unknown type" — va bene)
-        match timeout(Duration::from_millis(2000), ws.next()).await {
-            Ok(Some(Ok(_))) => {
-                rtts.push(sent_at.elapsed().as_millis() as u32);
+    for target in &targets {
+        for _ in 0..ATTEMPTS {
+            total_sent += 1;
+            let t0 = Instant::now();
+            match timeout(Duration::from_millis(2500), TcpStream::connect(target)).await {
+                Ok(Ok(_)) => {
+                    all_rtts.push(t0.elapsed().as_millis() as u32);
+                }
+                _ => {} // timeout o rifiutato — perso
             }
-            _ => {} // timeout o errore — contato come perso
         }
-
-        // Piccola pausa tra i ping
-        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let _ = ws.close(None).await;
+    let received = all_rtts.len() as u32;
+    let lost     = total_sent - received;
+    let loss_pct = (lost * 100 / total_sent) as u8;
 
-    let received = rtts.len() as u32;
-    let lost     = N - received;
-    let loss_pct = (lost * 100 / N) as u8;
-
-    let (min_ms, max_ms, avg_ms) = if rtts.is_empty() {
+    let (min_ms, max_ms, avg_ms) = if all_rtts.is_empty() {
         (0, 0, 0)
     } else {
-        let min = *rtts.iter().min().unwrap();
-        let max = *rtts.iter().max().unwrap();
-        let avg = rtts.iter().sum::<u32>() / rtts.len() as u32;
+        let min = *all_rtts.iter().min().unwrap();
+        let max = *all_rtts.iter().max().unwrap();
+        let avg = all_rtts.iter().sum::<u32>() / all_rtts.len() as u32;
         (min, max, avg)
+    };
+
+    let rating = if received == 0 {
+        "Assente".to_string()
+    } else if avg_ms < 80 && loss_pct == 0 {
+        "Eccellente".to_string()
+    } else if avg_ms < 200 && loss_pct < 10 {
+        "Buona".to_string()
+    } else {
+        "Scarsa".to_string()
     };
 
     Ok(ConnectionTestResult {
         success: received > 0,
-        relay_url,
-        pings_sent: N,
+        pings_sent: total_sent,
         pings_received: received,
         packet_loss_pct: loss_pct,
         latency_min_ms: min_ms,
         latency_max_ms: max_ms,
         latency_avg_ms: avg_ms,
-        error: if received == 0 { Some("Nessuna risposta dal relay".to_string()) } else { None },
+        rating,
+        error: if received == 0 { Some("Nessuna risposta — verifica la connessione internet".to_string()) } else { None },
     })
 }
 
