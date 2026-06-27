@@ -27,13 +27,13 @@ interface LogEntry {
 
 interface TestResult {
   success: boolean;
-  relay_url: string;
   pings_sent: number;
   pings_received: number;
   packet_loss_pct: number;
   latency_min_ms: number;
   latency_max_ms: number;
   latency_avg_ms: number;
+  rating: "Eccellente" | "Buona" | "Scarsa" | "Assente";
   error: string | null;
 }
 
@@ -607,13 +607,13 @@ export default function App() {
     } catch (e) {
       setTestResult({
         success: false,
-        relay_url: "",
         pings_sent: 0,
         pings_received: 0,
         packet_loss_pct: 100,
         latency_min_ms: 0,
         latency_max_ms: 0,
         latency_avg_ms: 0,
+        rating: "Assente",
         error: String(e),
       });
     } finally {
@@ -843,7 +843,7 @@ export default function App() {
                   borderRadius: "50%",
                   animation: "spin 0.7s linear infinite",
                 }} />
-                Test in corso (10 ping)...
+                Test in corso (15 ping)...
               </>
             ) : (
               <>◎ Test Connessione</>
@@ -862,14 +862,31 @@ export default function App() {
               gap: "12px",
             }}>
               {/* Intestazione risultato */}
-              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{
                   fontSize: "15px",
                   fontWeight: 700,
                   color: testResult.success ? "#00e87a" : "#ff4060",
                 }}>
-                  {testResult.success ? "✓ Relay raggiungibile" : "✗ Relay non raggiungibile"}
+                  {testResult.success ? "✓ Connessione Internet OK" : "✗ Nessuna connessione Internet"}
                 </span>
+                {testResult.success && (
+                  <span style={{
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: "6px",
+                    background: testResult.rating === "Eccellente" ? "rgba(0,232,122,0.15)"
+                              : testResult.rating === "Buona"      ? "rgba(255,170,0,0.15)"
+                              : "rgba(255,64,96,0.15)",
+                    color: testResult.rating === "Eccellente" ? "#00e87a"
+                         : testResult.rating === "Buona"      ? "#ffaa00"
+                         : "#ff4060",
+                    letterSpacing: "0.4px",
+                  }}>
+                    {testResult.rating}
+                  </span>
+                )}
               </div>
 
               {testResult.error && (
@@ -909,10 +926,6 @@ export default function App() {
                   ))}
                 </div>
               )}
-
-              <span style={{ fontSize: "10px", color: "#484f58", wordBreak: "break-all" }}>
-                {testResult.relay_url}
-              </span>
             </div>
           )}
 
