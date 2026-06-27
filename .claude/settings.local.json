@@ -16,7 +16,32 @@
       "Bash(git filter-branch *)",
       "Bash(git push *)",
       "Bash(gh run *)",
-      "Bash(gh workflow *)"
+      "Bash(gh workflow *)",
+      "Bash(cargo check *)",
+      "Bash(node server.js)",
+      "Bash(curl -s http://localhost:8080/health)",
+      "Bash(npx railway *)",
+      "Bash(railway login *)",
+      "Bash(railway whoami *)",
+      "Bash(git -C /Users/theottico/Downloads/autobridge-mac add src/App.tsx)",
+      "Bash(git -C /Users/theottico/Downloads/autobridge-mac commit -m ' *)",
+      "Bash(git -C /Users/theottico/Downloads/autobridge-mac add src-tauri/src/lib.rs)",
+      "Bash(git -C /Users/theottico/Downloads/autobridge-mac status)",
+      "Skill(run)",
+      "Skill(run:*)",
+      "Bash(echo \"PID: $!\")",
+      "Bash(osascript -e 'tell application \"AutoBridge Mac\" to activate')",
+      "Bash(osascript -e 'tell application \"System Events\" to set frontmost of \\(first process whose unix id is 78107\\) to true')",
+      "Bash(osascript -e ' *)",
+      "Bash(open -a /Users/theottico/Downloads/autobridge-mac/src-tauri/target/debug/autobridge-mac)",
+      "Bash(kill 78107)",
+      "Bash(open /Users/theottico/Downloads/autobridge-mac/src-tauri/target/debug/autobridge-mac)",
+      "Bash(pkill -f \"autobridge-mac\")",
+      "Bash(pkill -f \"vite\")",
+      "Bash(python3 -c ' *)",
+      "Bash(arp -a)",
+      "Bash(ping -c 2 -b 169.254.255.255)",
+      "Bash(ping -c 2 169.254.255.255)"
     ]
   }
 }

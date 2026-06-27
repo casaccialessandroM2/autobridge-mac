@@ -513,6 +513,7 @@ function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 // ── App ────────────────────────────────────────────────────────────────────────
 export default function App() {
   const [enetState, setEnetState] = useState<EnetState>("Disconnected");
+  const [gatewayIp, setGatewayIp] = useState<string | null>(null);
   const [connStatus, setConnStatus] = useState<ConnStatus>("Disconnected");
   const [vin, setVin] = useState<string | null>(null);
   const [quality, setQuality] = useState<QualityStats | null>(null);
@@ -563,6 +564,25 @@ export default function App() {
     }).then((u) => unlisten.push(u));
 
     return () => unlisten.forEach((u) => u());
+  }, []);
+
+  // Scansione ENET al boot e ogni 5s
+  useEffect(() => {
+    async function doScan() {
+      try {
+        const res = await invoke<{ ip: string; port: number } | null>("scan_enet");
+        if (res) {
+          setGatewayIp(`${res.ip}:${res.port}`);
+          setEnetState("CarDetected");
+        } else {
+          setGatewayIp(null);
+          setEnetState("Searching");
+        }
+      } catch {}
+    }
+    doScan();
+    const t = setInterval(doScan, 5000);
+    return () => clearInterval(t);
   }, []);
 
   useEffect(() => {
@@ -700,6 +720,11 @@ export default function App() {
                 />
                 <span style={styles.statusText}>{enetStateLabel(enetState)}</span>
               </div>
+              {gatewayIp && enetState === "CarDetected" && (
+                <span style={{ fontSize: "9px", color: "#00e87a", fontFamily: "monospace", marginTop: "2px" }}>
+                  {gatewayIp}
+                </span>
+              )}
             </div>
             <div style={styles.statusCard}>
               <span style={styles.statusCardLabel}>Connessione</span>

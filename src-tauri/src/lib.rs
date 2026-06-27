@@ -88,10 +88,26 @@ async fn connect(
         return Err(format!("Already {current}"));
     }
 
-    let config = state.config.lock().await.clone();
-    if config.remote_ip.trim().is_empty() {
-        return Err("Remote IP address is required".to_string());
+    // Se remote_ip è vuoto, prova a rilevare la BMW adesso
+    {
+        let ip_empty = state.config.lock().await.remote_ip.trim().is_empty();
+        if ip_empty {
+            use enet_scanner::{scan_for_bmw, probe_bmw_gateway};
+            if let Some(status) = scan_for_bmw().await {
+                let ip   = status.gateway_ip.clone();
+                let port = probe_bmw_gateway(&ip).await.unwrap_or(6801);
+                let mut cfg = state.config.lock().await;
+                cfg.remote_ip   = ip.clone();
+                cfg.remote_port = port;
+                drop(cfg);
+                state.log(&app, LogEntry::user(format!("BMW rilevata: {ip}:{port}"))).await;
+            } else {
+                return Err("Nessuna BMW rilevata sulla rete ENET".to_string());
+            }
+        }
     }
+
+    let config = state.config.lock().await.clone();
 
     // Command channel: UI → bridge task
     let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCommand>(32);
@@ -182,6 +198,46 @@ async fn update_advanced_config(
     // will be wired up once AppConfig gains those fields.
     let _ = config; // suppress unused-variable warning in the meantime
     Ok(())
+}
+
+/// Scansiona la rete ENET e aggiorna config.remote_ip se trova la BMW.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScanResult {
+    pub ip:   String,
+    pub port: u16,
+}
+
+#[tauri::command]
+async fn scan_enet(
+    app:   AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<ScanResult>, String> {
+    use enet_scanner::{scan_for_bmw, probe_bmw_gateway};
+    if let Some(status) = scan_for_bmw().await {
+        let ip   = status.gateway_ip.clone();
+        let port = probe_bmw_gateway(&ip).await.unwrap_or(6801);
+        {
+            let mut cfg = state.config.lock().await;
+            cfg.remote_ip   = ip.clone();
+            cfg.remote_port = port;
+        }
+        *state.enet_status.lock().await = state::EnetStatus {
+            state: "CarDetected".to_string(),
+            interface_name: status.interface_name,
+            ip: status.local_ip,
+            gateway_ip: ip.clone(),
+        };
+        state.log(&app, LogEntry::user(format!("BMW rilevata: {ip}:{port}"))).await;
+        Ok(Some(ScanResult { ip, port }))
+    } else {
+        *state.enet_status.lock().await = state::EnetStatus {
+            state: "Searching".to_string(),
+            interface_name: String::new(),
+            ip: String::new(),
+            gateway_ip: String::new(),
+        };
+        Ok(None)
+    }
 }
 
 /// Test della connessione internet del cliente via TCP su endpoint pubblici.
@@ -302,6 +358,7 @@ pub fn run() {
             update_advanced_config,
             export_logs,
             test_connection,
+            scan_enet,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AutoBridge Mac");
