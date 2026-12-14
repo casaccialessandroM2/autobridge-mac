@@ -713,27 +713,32 @@ async fn test_connection() -> Result<ConnectionTestResult, String> {
 /// - nessuna risposta    → "unknown" (potrebbe essere negato o rete vuota)
 #[tauri::command]
 async fn check_local_network() -> Result<String, String> {
-    use tokio::net::TcpStream;
-    use tokio::time::{timeout, Duration};
-
-    // Check affidabile: proviamo a connetterci ai nodi ENET noti (tabella ARP).
-    // Il vecchio check mDNS era inaffidabile perché la rete BMW non ha
-    // risponditori mDNS → dava sempre "unknown" e un banner fuorviante.
-    let cands = arp_pool_candidates();
-    if cands.is_empty() {
-        // Nessun nodo ENET noto (auto scollegata): impossibile dedurre il permesso.
-        return Ok("unknown".to_string());
-    }
-    // Se ANCHE UNA sola connessione locale riesce → il permesso Rete Locale è attivo.
-    for ip in &cands {
-        let addr = format!("{ip}:6801");
-        if let Ok(Ok(_)) = timeout(Duration::from_millis(600), TcpStream::connect(&addr)).await {
-            return Ok("granted".to_string());
+    // Controllo affidabile del permesso "Rete locale" di macOS (anche senza auto):
+    // con permesso NEGATO, l'invio di un pacchetto verso un indirizzo della rete
+    // locale fallisce SUBITO con "No route to host" (EHOSTUNREACH = 65);
+    // con permesso concesso l'invio riesce. Bersagli: router di casa + nodi ENET.
+    let mut targets: Vec<String> = arp_pool_candidates();
+    if let Ok(o) = sys_cmd("route").args(["-n", "get", "default"]).output() {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(g) = l.trim().strip_prefix("gateway:") {
+                let g = g.trim();
+                if let Ok(ip) = g.parse::<std::net::Ipv4Addr>() {
+                    if ip.is_private() || ip.is_link_local() { targets.push(g.to_string()); }
+                }
+            }
         }
     }
-    // Nodi presenti in ARP ma nessuno raggiungibile: può essere permesso negato
-    // (TCC) OPPURE auto addormentata (6801 chiuso). Non allarmiamo: "unknown".
-    Ok("unknown".to_string())
+    if targets.is_empty() { return Ok("unknown".to_string()); }
+    let sock = match std::net::UdpSocket::bind("0.0.0.0:0") { Ok(s) => s, Err(_) => return Ok("unknown".to_string()) };
+    let mut denied = 0usize;
+    for t in &targets {
+        match sock.send_to(&[0u8], (t.as_str(), 9)) {
+            Ok(_) => return Ok("granted".to_string()),
+            Err(e) if e.raw_os_error() == Some(65) => denied += 1,
+            Err(_) => {}
+        }
+    }
+    Ok(if denied == targets.len() { "denied" } else { "unknown" }.to_string())
 }
 
 /// Poke proattivo della rete locale all'avvio: un tentativo di connessione a un
