@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Accesso alla rete locale (richiesto da macOS 14+ per ARP, link-local
+         169.254.x.x, scoperta della BMW via ENET e mDNS/Bonjour). -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AutoBridge usa la rete locale per rilevare la centralina BMW collegata via cavo ENET e per stabilire il ponte diagnostico.</string>
+
+    <!-- Servizi Bonjour annunciati/cercati sulla rete ENET. -->
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_bmw-enet._tcp</string>
+        <string>_doip._tcp</string>
+        <string>_http._tcp</string>
+    </array>
+
+    <!-- Permette connessioni HTTP in chiaro verso gli IP locali della BMW
+         (link-local non usa TLS). -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+</dict>
+</plist>

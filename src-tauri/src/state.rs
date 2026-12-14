@@ -97,6 +97,8 @@ pub struct AppState {
     pub vin:         Mutex<Option<String>>,
     pub quality:     Mutex<QualityStats>,
     pub session_id:  Mutex<Option<String>>,
+    /// IP del gateway diagnostico BMW (appreso/sondato), condiviso col bridge.
+    pub gateway:     Arc<Mutex<Option<String>>>,
 }
 
 impl AppState {
@@ -110,6 +112,7 @@ impl AppState {
             vin:         Mutex::new(None),
             quality:     Mutex::new(QualityStats::default()),
             session_id:  Mutex::new(None),
+            gateway:     Arc::new(Mutex::new(None)),
         })
     }
 

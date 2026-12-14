@@ -17,6 +17,7 @@ type ConnStatus =
   | "ReadingVin"
   | "ConnectingRelay"
   | "WaitingPeer"
+  | "Reconnecting"
   | "Connected";
 
 interface LogEntry {
@@ -33,6 +34,9 @@ interface TestResult {
   latency_min_ms: number;
   latency_max_ms: number;
   latency_avg_ms: number;
+  jitter_ms: number;
+  download_mbps: number;
+  upload_mbps: number;
   rating: "Eccellente" | "Buona" | "Scarsa" | "Assente";
   error: string | null;
 }
@@ -46,6 +50,9 @@ interface AdvancedConfig {
   manual_interface: string;
   debug_mode: boolean;
 }
+
+// Password modalità sviluppatore (cambiala qui)
+const DEV_PASSWORD = "bmw-dev";
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 function enetStateColor(s: EnetState): string {
@@ -66,6 +73,8 @@ function connStatusColor(s: ConnStatus): string {
 function connStatusLabel(s: ConnStatus): string {
   if (s === "Disconnected") return "Non connesso";
   if (s === "Connected") return "Tecnico connesso";
+  if (s === "WaitingPeer") return "In attesa del tecnico";
+  if (s === "Reconnecting") return "Riconnessione...";
   return "Connessione in corso...";
 }
 function qualityLabel(q: QualityStats["quality"]): string {
@@ -516,12 +525,24 @@ export default function App() {
   const [gatewayIp, setGatewayIp] = useState<string | null>(null);
   const [connStatus, setConnStatus] = useState<ConnStatus>("Disconnected");
   const [vin, setVin] = useState<string | null>(null);
+  const [sessionCode, setSessionCode] = useState<string>("");
+  const [carUnplugged, setCarUnplugged] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [quality, setQuality] = useState<QualityStats | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [isTesting, setIsTesting] = useState(false);
+  const [relayResult, setRelayResult] = useState<{ success: boolean; latency_ms: number; relay_url: string; error: string | null } | null>(null);
+  const [isTestingRelay, setIsTestingRelay] = useState(false);
+  const [netPerm, setNetPerm] = useState<"granted" | "unknown" | "denied" | "checking">("checking");
+  const [netBannerDismissed, setNetBannerDismissed] = useState(false);
+  const [report, setReport] = useState<string | null>(null);
+  const [isGeneratingReport, setIsGeneratingReport] = useState(false);
+  const [devUnlocked, setDevUnlocked] = useState(false);
+  const [devPwInput, setDevPwInput] = useState("");
+  const [devError, setDevError] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
 
   const [config, setConfig] = useState<AdvancedConfig>({
@@ -535,22 +556,33 @@ export default function App() {
   });
 
   const isConnected = connStatus === "Connected";
+  // Sessione aperta (anche in attesa del tecnico o in riconnessione): il
+  // pulsante deve permettere di DISCONNETTERE, non restare bloccato.
+  const sessionActive = isConnected || !!sessionCode ||
+    connStatus === "WaitingPeer" || connStatus === "Reconnecting";
   const isReadingVin = connStatus === "ReadingVin";
 
   useEffect(() => {
     const unlisten: Array<() => void> = [];
 
-    listen<{ state: EnetState; interface: string; ip: string }>("enet_status", (e) => {
+    listen<{ state: EnetState; interface_name?: string; ip?: string; gateway_ip?: string }>("enet_status", (e) => {
       setEnetState(e.payload.state);
+      if (e.payload.gateway_ip) setGatewayIp(`${e.payload.gateway_ip}:6801`);
+      else setGatewayIp(null);
     }).then((u) => unlisten.push(u));
 
     listen<string>("vin_detected", (e) => {
       setVin(e.payload);
     }).then((u) => unlisten.push(u));
 
+    listen<string>("session_code", (e) => {
+      setSessionCode(e.payload);
+    }).then((u) => unlisten.push(u));
+
     listen<ConnStatus>("connection_status", (e) => {
       setConnStatus(e.payload);
-      if (e.payload === "Connected" || e.payload === "Disconnected") {
+      if (e.payload === "Connected" || e.payload === "Disconnected" ||
+          e.payload === "WaitingPeer" || e.payload === "Reconnecting") {
         setIsConnecting(false);
       }
     }).then((u) => unlisten.push(u));
@@ -566,24 +598,45 @@ export default function App() {
     return () => unlisten.forEach((u) => u());
   }, []);
 
-  // Scansione ENET al boot e ogni 5s
+  // Nessuna scansione automatica: il rilevamento ENET avviene solo quando
+  // l'utente preme "Connetti" (vedi handleConnect). Lo stato ENET viene poi
+  // aggiornato dagli eventi "enet_status" emessi dal backend durante connect().
+
+  // Controllo permesso Rete Locale all'avvio
+  async function checkNetPerm() {
+    setNetPerm("checking");
+    try {
+      const r = await invoke<string>("check_local_network");
+      setNetPerm((r as "granted" | "unknown" | "denied") ?? "unknown");
+    } catch {
+      setNetPerm("unknown");
+    }
+  }
+  useEffect(() => { checkNetPerm(); }, []);
+
+  // Durante una sessione attiva controlla che l'auto resti collegata.
   useEffect(() => {
-    async function doScan() {
+    if (!sessionCode) { setCarUnplugged(false); return; }
+    let stop = false;
+    async function check() {
       try {
-        const res = await invoke<{ ip: string; port: number } | null>("scan_enet");
-        if (res) {
-          setGatewayIp(`${res.ip}:${res.port}`);
-          setEnetState("CarDetected");
-        } else {
-          setGatewayIp(null);
-          setEnetState("Searching");
-        }
+        const present = await invoke<boolean>("car_present");
+        if (!stop) setCarUnplugged(!present);
       } catch {}
     }
-    doScan();
-    const t = setInterval(doScan, 5000);
-    return () => clearInterval(t);
-  }, []);
+    check();
+    const t = setInterval(check, 4000);
+    return () => { stop = true; clearInterval(t); };
+  }, [sessionCode]);
+
+  async function handleReconnect() {
+    setIsReconnecting(true);
+    try {
+      const ok = await invoke<boolean>("recheck_car");
+      if (ok) setCarUnplugged(false);
+    } catch {}
+    finally { setIsReconnecting(false); }
+  }
 
   useEffect(() => {
     if (logRef.current) {
@@ -592,12 +645,19 @@ export default function App() {
   }, [logs]);
 
   async function handleConnect() {
-    if (isConnected) {
-      await invoke("disconnect");
+    if (sessionActive) {
+      try { await invoke("disconnect"); } catch { /* già disconnesso */ }
       setIsConnecting(false);
     } else {
       setIsConnecting(true);
-      await invoke("connect");
+      try {
+        await invoke("connect");
+      } catch (e) {
+        setIsConnecting(false);
+        setLogs((prev) => [...prev.slice(-99), {
+          timestamp: new Date().toISOString(), level: "ERROR", message: String(e),
+        } as LogEntry]);
+      }
     }
   }
 
@@ -633,6 +693,9 @@ export default function App() {
         latency_min_ms: 0,
         latency_max_ms: 0,
         latency_avg_ms: 0,
+        jitter_ms: 0,
+        download_mbps: 0,
+        upload_mbps: 0,
         rating: "Assente",
         error: String(e),
       });
@@ -641,20 +704,61 @@ export default function App() {
     }
   }
 
-  const connectBtnBg = isConnected
+  function handleDevUnlock() {
+    if (devPwInput === DEV_PASSWORD) {
+      setDevUnlocked(true);
+      setDevError(false);
+      setDevPwInput("");
+    } else {
+      setDevError(true);
+    }
+  }
+
+  async function handleDevReport() {
+    setIsGeneratingReport(true);
+    setReport(null);
+    try {
+      const r = await invoke<string>("dev_report");
+      setReport(r);
+    } catch (e) {
+      setReport(`Errore generazione report:\n${String(e)}`);
+    } finally {
+      setIsGeneratingReport(false);
+    }
+  }
+
+  async function handleTestRelay() {
+    setIsTestingRelay(true);
+    setRelayResult(null);
+    try {
+      const result = await invoke<{ success: boolean; latency_ms: number; relay_url: string; error: string | null }>("test_relay");
+      setRelayResult(result);
+    } catch (e) {
+      setRelayResult({ success: false, latency_ms: 0, relay_url: "", error: String(e) });
+    } finally {
+      setIsTestingRelay(false);
+    }
+  }
+
+  const busy = isConnecting && !sessionActive;
+  const connectBtnBg = sessionActive
     ? "#C0272D"
-    : isConnecting
+    : busy
     ? "linear-gradient(135deg, #0f1a2e, #1a1030)"
     : "linear-gradient(135deg, #5BB8E4 0%, #1B3F94 50%, #DC0A1E 100%)";
-  const connectBtnColor = isConnecting ? "#566375" : "#fff";
-  const connectBtnText = isConnected ? "DISCONNETTI" : isConnecting ? "CONNESSIONE..." : "CONNETTI";
-  const connectBtnShadow = isConnected
+  const connectBtnColor = busy ? "#566375" : "#fff";
+  const connectBtnText = sessionActive ? "DISCONNETTI" : busy ? "CONNESSIONE..." : "CONNETTI";
+  const connectBtnShadow = sessionActive
     ? "0 8px 24px #DC0A1E33"
-    : isConnecting
+    : busy
     ? "none"
     : "0 8px 32px #5BB8E440, 0 2px 8px #1B3F9430";
 
-  const visibleLogs = logs.slice(-8);
+  // Mostra solo i messaggi rilevanti per l'utente; nascondi il rumore tecnico
+  // (INFO / DOIP / DEBUG) dalla vista utente.
+  const visibleLogs = logs
+    .filter((e) => e.level === "USER" || e.level === "WARN" || e.level === "ERROR")
+    .slice(-8);
 
   return (
     <>
@@ -694,6 +798,118 @@ export default function App() {
 
           <div style={styles.divider} />
 
+          {/* Banner permesso Rete Locale */}
+          {netPerm !== "granted" && netPerm !== "checking" && !netBannerDismissed && (
+            <div style={{
+              background: "rgba(255,170,0,0.08)",
+              border: "1px solid rgba(255,170,0,0.35)",
+              borderRadius: "12px",
+              padding: "12px 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+            }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span style={{ fontSize: "13px", fontWeight: 700, color: "#ffaa00" }}>
+                  ⚠ Permesso Rete Locale non confermato
+                </span>
+                <button
+                  onClick={() => setNetBannerDismissed(true)}
+                  style={{ background: "none", border: "none", color: "#8899aa",
+                           fontSize: "14px", cursor: "pointer", lineHeight: 1 }}
+                >✕</button>
+              </div>
+              <span style={{ fontSize: "11.5px", color: "#c8b890", lineHeight: 1.5 }}>
+                Senza questo permesso macOS blocca il rilevamento della BMW via cavo ENET.
+                Apri Impostazioni → Privacy e sicurezza → Rete locale e attiva
+                <b> AutoBridge Mac</b>, poi premi Riprova.
+              </span>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  onClick={() => invoke("open_local_network_settings")}
+                  style={{
+                    flex: 1, padding: "8px 0", borderRadius: "9px",
+                    border: "1px solid rgba(255,170,0,0.45)", background: "rgba(255,170,0,0.12)",
+                    color: "#ffaa00", fontSize: "12px", fontWeight: 600, cursor: "pointer",
+                  }}
+                >Apri Impostazioni</button>
+                <button
+                  onClick={checkNetPerm}
+                  style={{
+                    flex: 1, padding: "8px 0", borderRadius: "9px",
+                    border: "1px solid #30363d", background: "none",
+                    color: "#8899aa", fontSize: "12px", fontWeight: 600, cursor: "pointer",
+                  }}
+                >↻ Riprova</button>
+              </div>
+            </div>
+          )}
+
+          {/* Codice sessione (da comunicare al tecnico Windows) */}
+          {sessionCode && (
+            <div style={{
+              background: "linear-gradient(135deg, rgba(91,184,228,0.12), rgba(27,63,148,0.12))",
+              border: "1px solid rgba(91,184,228,0.4)",
+              borderRadius: "14px",
+              padding: "14px 18px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "6px",
+              alignItems: "center",
+            }}>
+              <span style={{ fontSize: "10px", color: "#8db8d8", fontWeight: 700,
+                             letterSpacing: "1px", textTransform: "uppercase" }}>
+                Codice sessione — comunicalo al tecnico
+              </span>
+              <span style={{ fontSize: "34px", fontWeight: 800, letterSpacing: "8px",
+                             fontFamily: "'SF Mono', Menlo, monospace", color: "#5BB8E4",
+                             textShadow: "0 0 18px rgba(91,184,228,0.5)" }}>
+                {sessionCode}
+              </span>
+            </div>
+          )}
+
+          {/* Avviso auto scollegata */}
+          {carUnplugged && (
+            <div style={{
+              background: "rgba(255,64,96,0.10)",
+              border: "1px solid rgba(255,64,96,0.45)",
+              borderRadius: "12px",
+              padding: "12px 14px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "8px",
+            }}>
+              <span style={{ fontSize: "13px", fontWeight: 700, color: "#ff4060" }}>
+                ⚠ Auto scollegata
+              </span>
+              <span style={{ fontSize: "11.5px", color: "#e0a0aa", lineHeight: 1.5 }}>
+                Il cavo ENET è stato scollegato. Ricollegalo all'auto e premi Riconnetti
+                per riprendere la sessione (senza reinserire il codice su Windows).
+              </span>
+              <button
+                onClick={handleReconnect}
+                disabled={isReconnecting}
+                style={{
+                  padding: "9px 0", borderRadius: "10px",
+                  border: "1px solid rgba(255,64,96,0.5)", background: "rgba(255,64,96,0.15)",
+                  color: "#ff6070", fontSize: "13px", fontWeight: 700,
+                  cursor: isReconnecting ? "not-allowed" : "pointer",
+                  display: "flex", alignItems: "center", justifyContent: "center", gap: "8px",
+                }}
+              >
+                {isReconnecting ? (
+                  <>
+                    <span style={{ display: "inline-block", width: "14px", height: "14px",
+                      border: "2px solid rgba(255,64,96,0.3)", borderTop: "2px solid #ff6070",
+                      borderRadius: "50%", animation: "spin 0.7s linear infinite" }} />
+                    Riconnessione...
+                  </>
+                ) : "↻ Riconnetti"}
+              </button>
+            </div>
+          )}
+
           {/* VIN Panel */}
           <div style={styles.vinPanel}>
             <div style={styles.vinGlow} />
@@ -714,13 +930,15 @@ export default function App() {
                 <div
                   style={{
                     ...styles.dot,
-                    background: enetStateColor(enetState),
-                    boxShadow: `0 0 6px ${enetStateColor(enetState)}88`,
+                    background: carUnplugged ? "#ff4060" : enetStateColor(enetState),
+                    boxShadow: `0 0 6px ${(carUnplugged ? "#ff4060" : enetStateColor(enetState))}88`,
                   }}
                 />
-                <span style={styles.statusText}>{enetStateLabel(enetState)}</span>
+                <span style={{ ...styles.statusText, color: carUnplugged ? "#ff4060" : undefined }}>
+                  {carUnplugged ? "Auto scollegata" : enetStateLabel(enetState)}
+                </span>
               </div>
-              {gatewayIp && enetState === "CarDetected" && (
+              {gatewayIp && enetState === "CarDetected" && !carUnplugged && (
                 <span style={{ fontSize: "9px", color: "#00e87a", fontFamily: "monospace", marginTop: "2px" }}>
                   {gatewayIp}
                 </span>
@@ -748,12 +966,12 @@ export default function App() {
               background: connectBtnBg,
               color: connectBtnColor,
               boxShadow: connectBtnShadow,
-              border: isConnecting ? "1px solid #1e2535" : "none",
-              animation: isConnecting && !isConnected ? "pulse 1.6s ease-in-out infinite" : "none",
+              border: busy ? "1px solid #1e2535" : "none",
+              animation: busy ? "pulse 1.6s ease-in-out infinite" : "none",
             }}
             onClick={handleConnect}
           >
-            {isConnecting && !isConnected ? <Spinner /> : null}
+            {busy ? <Spinner /> : null}
             {connectBtnText}
           </button>
 
@@ -868,7 +1086,7 @@ export default function App() {
                   borderRadius: "50%",
                   animation: "spin 0.7s linear infinite",
                 }} />
-                Test in corso (15 ping)...
+                Test in corso (ping + velocità)...
               </>
             ) : (
               <>◎ Test Connessione</>
@@ -927,16 +1145,22 @@ export default function App() {
                   gap: "10px",
                 }}>
                   {[
-                    { label: "Pacchetti inviati",   value: `${testResult.pings_sent}` },
-                    { label: "Pacchetti ricevuti",  value: `${testResult.pings_received}` },
+                    { label: "Download",            value: `${testResult.download_mbps} Mbps`,
+                      color: testResult.download_mbps > 50 ? "#00e87a"
+                           : testResult.download_mbps > 10 ? "#ffaa00" : "#ff4060" },
+                    { label: "Upload",              value: `${testResult.upload_mbps} Mbps`,
+                      color: testResult.upload_mbps > 10 ? "#00e87a"
+                           : testResult.upload_mbps > 2  ? "#ffaa00" : "#ff4060" },
+                    { label: "Ping medio",          value: `${testResult.latency_avg_ms} ms`,
+                      color: testResult.latency_avg_ms < 40 ? "#00e87a"
+                           : testResult.latency_avg_ms < 120 ? "#ffaa00" : "#ff4060" },
+                    { label: "Jitter",              value: `${testResult.jitter_ms} ms`,
+                      color: testResult.jitter_ms < 10 ? "#00e87a"
+                           : testResult.jitter_ms < 30 ? "#ffaa00" : "#ff4060" },
                     { label: "Perdita pacchetti",   value: `${testResult.packet_loss_pct}%`,
                       color: testResult.packet_loss_pct === 0 ? "#00e87a"
                            : testResult.packet_loss_pct < 20  ? "#ffaa00" : "#ff4060" },
-                    { label: "Latenza media",       value: `${testResult.latency_avg_ms} ms`,
-                      color: testResult.latency_avg_ms < 100 ? "#00e87a"
-                           : testResult.latency_avg_ms < 300 ? "#ffaa00" : "#ff4060" },
-                    { label: "Latenza min",         value: `${testResult.latency_min_ms} ms` },
-                    { label: "Latenza max",         value: `${testResult.latency_max_ms} ms` },
+                    { label: "Ping min / max",      value: `${testResult.latency_min_ms} / ${testResult.latency_max_ms} ms` },
                   ].map(({ label, value, color }) => (
                     <div key={label} style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
                       <span style={{ fontSize: "10px", color: "#8899aa", fontWeight: 600,
@@ -1050,6 +1274,195 @@ export default function App() {
             <button style={styles.exportBtn} onClick={handleExportLogs}>
               Esporta log
             </button>
+
+            {/* ── Modalità sviluppatore ─────────────────────────────── */}
+            <div style={{
+              marginTop: "18px",
+              paddingTop: "16px",
+              borderTop: "1px solid #1e2535",
+            }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px" }}>
+                <span style={{ fontSize: "13px", fontWeight: 700, color: "#a08cf0", letterSpacing: "0.3px" }}>
+                  ⚙ Modalità sviluppatore
+                </span>
+                {devUnlocked && (
+                  <span style={{
+                    fontSize: "9px", fontWeight: 700, padding: "2px 7px", borderRadius: "5px",
+                    background: "rgba(160,140,240,0.15)", color: "#a08cf0",
+                    textTransform: "uppercase", letterSpacing: "0.5px",
+                  }}>
+                    Attiva
+                  </span>
+                )}
+              </div>
+
+              {!devUnlocked ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <input
+                      style={{ ...styles.input, flex: 1, borderColor: devError ? "#4a1f24" : undefined }}
+                      type="password"
+                      value={devPwInput}
+                      onChange={(e) => { setDevPwInput(e.target.value); setDevError(false); }}
+                      onKeyDown={(e) => e.key === "Enter" && handleDevUnlock()}
+                      placeholder="Password sviluppatore"
+                    />
+                    <button
+                      onClick={handleDevUnlock}
+                      style={{
+                        padding: "0 18px", borderRadius: "10px", border: "1px solid #a08cf055",
+                        background: "rgba(160,140,240,0.12)", color: "#a08cf0",
+                        fontSize: "13px", fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap",
+                      }}
+                    >
+                      Sblocca
+                    </button>
+                  </div>
+                  {devError && (
+                    <span style={{ fontSize: "11px", color: "#ff4060" }}>Password errata</span>
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                  {/* Test Relay */}
+                  <button
+                    onClick={handleTestRelay}
+                    disabled={isTestingRelay}
+                    style={{
+                      width: "100%", height: "42px", borderRadius: "21px",
+                      border: "1px solid #30363d", background: "none",
+                      color: isTestingRelay ? "#8899aa" : "#a08cf0",
+                      fontSize: "13px", fontWeight: 600,
+                      cursor: isTestingRelay ? "not-allowed" : "pointer",
+                      display: "flex", alignItems: "center", justifyContent: "center",
+                      gap: "8px", transition: "border-color 0.2s, color 0.2s", letterSpacing: "0.3px",
+                    }}
+                  >
+                    {isTestingRelay ? (
+                      <>
+                        <span style={{
+                          display: "inline-block", width: "14px", height: "14px",
+                          border: "2px solid #30363d", borderTop: "2px solid #a08cf0",
+                          borderRadius: "50%", animation: "spin 0.7s linear infinite",
+                        }} />
+                        Test relay in corso...
+                      </>
+                    ) : (
+                      <>◎ Test Relay</>
+                    )}
+                  </button>
+
+                  {/* Risultato test relay */}
+                  {relayResult && (
+                    <div style={{
+                      background: relayResult.success ? "#0d1a28" : "#1a0d10",
+                      border: `1px solid ${relayResult.success ? "#1f3566" : "#4a1f24"}`,
+                      borderRadius: "14px", padding: "16px 20px",
+                      display: "flex", flexDirection: "column", gap: "10px",
+                    }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                        <span style={{
+                          fontSize: "15px", fontWeight: 700,
+                          color: relayResult.success ? "#a08cf0" : "#ff4060",
+                        }}>
+                          {relayResult.success ? "✓ Relay raggiungibile" : "✗ Relay non raggiungibile"}
+                        </span>
+                        {relayResult.success && (
+                          <span style={{
+                            fontSize: "12px", fontWeight: 700, fontFamily: "monospace",
+                            color: relayResult.latency_ms < 100 ? "#a08cf0" : relayResult.latency_ms < 300 ? "#ffaa00" : "#ff4060",
+                          }}>
+                            {relayResult.latency_ms} ms
+                          </span>
+                        )}
+                      </div>
+                      {relayResult.error && (
+                        <span style={{ fontSize: "12px", color: "#ff4060", fontFamily: "monospace" }}>
+                          {relayResult.error}
+                        </span>
+                      )}
+                      {relayResult.success && (
+                        <span style={{ fontSize: "11px", color: "#566375", fontFamily: "monospace",
+                                       overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {relayResult.relay_url}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Report diagnostico */}
+                  <button
+                    onClick={handleDevReport}
+                    disabled={isGeneratingReport}
+                    style={{
+                      width: "100%", height: "42px", borderRadius: "21px",
+                      border: "1px solid #30363d", background: "none",
+                      color: isGeneratingReport ? "#8899aa" : "#a08cf0",
+                      fontSize: "13px", fontWeight: 600,
+                      cursor: isGeneratingReport ? "not-allowed" : "pointer",
+                      display: "flex", alignItems: "center", justifyContent: "center",
+                      gap: "8px", transition: "border-color 0.2s, color 0.2s", letterSpacing: "0.3px",
+                    }}
+                  >
+                    {isGeneratingReport ? (
+                      <>
+                        <span style={{
+                          display: "inline-block", width: "14px", height: "14px",
+                          border: "2px solid #30363d", borderTop: "2px solid #a08cf0",
+                          borderRadius: "50%", animation: "spin 0.7s linear infinite",
+                        }} />
+                        Generazione report...
+                      </>
+                    ) : (
+                      <>▦ Report diagnostico</>
+                    )}
+                  </button>
+
+                  {report && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                      <pre style={{
+                        background: "#0a0e16",
+                        border: "1px solid #1e2535",
+                        borderRadius: "12px",
+                        padding: "14px 16px",
+                        margin: 0,
+                        fontSize: "11px",
+                        lineHeight: 1.5,
+                        color: "#c8d4e0",
+                        fontFamily: "'SF Mono', Menlo, monospace",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        maxHeight: "320px",
+                        overflowY: "auto",
+                      }}>
+                        {report}
+                      </pre>
+                      <button
+                        onClick={() => navigator.clipboard.writeText(report)}
+                        style={{
+                          alignSelf: "flex-end", padding: "6px 14px", borderRadius: "8px",
+                          border: "1px solid #30363d", background: "none", color: "#8899aa",
+                          fontSize: "12px", fontWeight: 600, cursor: "pointer",
+                        }}
+                      >
+                        ⧉ Copia
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Diritti d'autore */}
+            <div style={{
+              marginTop: "16px", paddingTop: "14px",
+              borderTop: "1px solid #1e2535",
+              textAlign: "center",
+            }}>
+              <span style={{ fontSize: "11px", color: "#566375" }}>
+                AutoBridge Mac v0.1.3 · © 2026 Alessandro Casaccia
+              </span>
+            </div>
           </div>
         </div>
       )}

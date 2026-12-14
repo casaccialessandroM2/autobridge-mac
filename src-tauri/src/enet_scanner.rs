@@ -69,7 +69,7 @@ async fn tcp_probe(ip: &str, port: u16) -> bool {
     // Aspetta 300ms e leggi con peek — se arriva EOF o reset subito, non è il nostro gateway
     let mut buf = [0u8; 1];
     match timeout(Duration::from_millis(300), async {
-        let mut s = stream;
+        let s = stream;
         // try_read: se la connessione è viva ma senza dati, WouldBlock = ok
         match s.try_read(&mut buf) {
             Ok(0) => false,  // EOF immediato — non è il gateway

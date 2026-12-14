@@ -22,6 +22,9 @@ pub struct AppConfig {
     pub remote_ip: String,
     /// Remote DoIP TCP port (default: 13400)
     pub remote_port: u16,
+    /// BMW ENET UDP discovery port (default: 6811)
+    #[serde(default = "default_udp_port")]
+    pub udp_port: u16,
     /// Optional session identifier for logging
     pub session_code: String,
     /// Local WebSocket tunnel listen port (default: 8765)
@@ -36,12 +39,15 @@ pub struct AppConfig {
     pub debug_mode: bool,
 }
 
+fn default_udp_port() -> u16 { 6811 }
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             interface_name:      String::new(),
             remote_ip:           String::new(),
             remote_port:         13400,
+            udp_port:            6811,
             session_code:        String::new(),
             local_ws_port:       8765,
             doip_source_address: 0x0E00,
